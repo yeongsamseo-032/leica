@@ -16,6 +16,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -67,7 +69,9 @@ import com.leicastyle.camera.model.LeicaPresets
 import com.leicastyle.camera.processor.LeicaImageProcessor
 import com.leicastyle.camera.ui.theme.LeicaCard
 import com.leicastyle.camera.ui.theme.LeicaRed
+import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 @Composable
 fun CameraScreen() {
@@ -86,6 +90,9 @@ fun CameraScreen() {
     var showTuning by remember { mutableStateOf(false) }
     var useFrontCamera by remember { mutableStateOf(false) }
     var exposureIndex by remember { mutableIntStateOf(0) }
+    var zoomRatio by remember { mutableFloatStateOf(1.0f) }
+    var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
+    var maxZoomRatio by remember { mutableFloatStateOf(10.0f) }
     var isSaving by remember { mutableStateOf(false) }
 
     var camera by remember { mutableStateOf<Camera?>(null) }
@@ -122,7 +129,7 @@ fun CameraScreen() {
         }
     }
 
-    // Bind CameraX
+    // Bind CameraX and observe supported zoom range (ultra-wide to telephoto)
     LaunchedEffect(useFrontCamera) {
         val cameraProvider = ProcessCameraProvider.getInstance(context).get()
         val preview = Preview.Builder().build().also {
@@ -134,17 +141,47 @@ fun CameraScreen() {
             CameraSelector.DEFAULT_BACK_CAMERA
         }
         cameraProvider.unbindAll()
-        camera = cameraProvider.bindToLifecycle(
+        val boundCamera = cameraProvider.bindToLifecycle(
             lifecycleOwner,
             selector,
             preview,
             imageCapture
         )
+        camera = boundCamera
         exposureIndex = 0
+        zoomRatio = 1.0f
+
+        boundCamera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
+            minZoomRatio = state.minZoomRatio
+            maxZoomRatio = state.maxZoomRatio
+        }
     }
 
     LaunchedEffect(exposureIndex, camera) {
         camera?.cameraControl?.setExposureCompensationIndex(exposureIndex)
+    }
+
+    LaunchedEffect(zoomRatio, camera) {
+        val clamped = zoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
+        camera?.cameraControl?.setZoomRatio(clamped)
+    }
+
+    val zoomPresets = remember(minZoomRatio, maxZoomRatio, useFrontCamera) {
+        if (useFrontCamera) {
+            buildList {
+                if (minZoomRatio < 0.9f) add(minZoomRatio)
+                add(1.0f)
+                if (maxZoomRatio >= 2.0f) add(2.0f)
+            }
+        } else {
+            buildList {
+                if (minZoomRatio < 0.9f) add(minZoomRatio) // 초광각 (0.5x~0.6x)
+                add(1.0f)                                   // 광각 (1x)
+                if (maxZoomRatio >= 2.0f) add(2.0f)
+                if (maxZoomRatio >= 3.0f) add(3.0f)
+                if (maxZoomRatio >= 5.0f) add(5.0f)
+            }
+        }
     }
 
     Column(
@@ -194,12 +231,19 @@ fun CameraScreen() {
             }
         }
 
-        // Viewfinder
+        // Viewfinder with pinch-to-zoom & lens zoom selector
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
+                .pointerInput(minZoomRatio, maxZoomRatio) {
+                    detectTransformGestures { _, _, zoomChange, _ ->
+                        if (zoomChange != 1f) {
+                            zoomRatio = (zoomRatio * zoomChange).coerceIn(minZoomRatio, maxZoomRatio)
+                        }
+                    }
+                }
         ) {
             AndroidView(
                 factory = { previewView },
@@ -208,6 +252,43 @@ fun CameraScreen() {
 
             if (showGrid) {
                 RuleOfThirdsGrid(modifier = Modifier.fillMaxSize())
+            }
+
+            // Zoom Pill Bar (초광각 / 광각 / 망원 배율 선택)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (showTuning) 148.dp else 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    zoomPresets.forEach { presetZoom ->
+                        val isSelected = abs(zoomRatio - presetZoom) < 0.15f
+                        val label = formatZoomLabel(presetZoom)
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (isSelected) LeicaRed else Color.Transparent)
+                                .clickable { zoomRatio = presetZoom }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
             }
 
             if (showTuning) {
@@ -248,13 +329,13 @@ fun CameraScreen() {
         ) {
             Column(modifier = Modifier.width(64.dp)) {
                 Text(
-                    text = "${(intensity * 100).toInt()}%",
+                    text = formatZoomLabel(zoomRatio),
                     color = Color.White,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium
                 )
                 Text(
-                    text = "필터 강도",
+                    text = "강도 ${(intensity * 100).toInt()}%",
                     color = Color.Gray,
                     fontSize = 11.sp
                 )
@@ -303,6 +384,14 @@ fun CameraScreen() {
                 }
             }
         }
+    }
+}
+
+private fun formatZoomLabel(zoom: Float): String {
+    return if (zoom >= 1.0f && abs(zoom - zoom.toInt()) < 0.05f) {
+        "${zoom.toInt()}x"
+    } else {
+        String.format(Locale.US, "%.1fx", zoom)
     }
 }
 

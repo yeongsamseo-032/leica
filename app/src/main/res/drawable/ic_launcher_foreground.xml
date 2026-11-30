@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer silver camera lens ring -->
+    <path
+        android:fillColor="#D9D9D9"
+        android:pathData="M54,28 A26,26 0 1,0 54,80 A26,26 0 1,0 54,28 Z" />
+    <!-- Inner dark lens barrel -->
+    <path
+        android:fillColor="#181818"
+        android:pathData="M54,32 A22,22 0 1,0 54,76 A22,22 0 1,0 54,32 Z" />
+    <!-- Iconic Leica-inspired crimson red dot center -->
+    <path
+        android:fillColor="#E30613"
+        android:pathData="M54,37 A17,17 0 1,0 54,71 A17,17 0 1,0 54,37 Z" />
+    <!-- Subtle glass reflection highlight -->
+    <path
+        android:fillColor="#55FFFFFF"
+        android:pathData="M48,43 A4,4 0 1,0 48,51 A4,4 0 1,0 48,43 Z" />
+    <!-- Rangefinder viewfinder window on top right -->
+    <path
+        android:fillColor="#E0E0E0"
+        android:pathData="M69,16 h12 a2,2 0 0,1 2,2 v6 a2,2 0 0,1 -2,2 h-12 a2,2 0 0,1 -2,-2 v-6 a2,2 0 0,1 2,-2 z" />
+    <path
+        android:fillColor="#1E293B"
+        android:pathData="M71,18 h8 v6 h-8 z" />
+</vector>
