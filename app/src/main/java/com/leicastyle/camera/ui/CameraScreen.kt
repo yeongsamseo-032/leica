@@ -178,14 +178,16 @@ fun CameraScreen() {
             .build()
     }
     val videoCapture = remember {
-        val qualitySelector = QualitySelector.from(
-            Quality.FHD,
-            FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)
-        )
-        val recorder = Recorder.Builder()
-            .setQualitySelector(qualitySelector)
-            .build()
-        VideoCapture.withOutput(recorder)
+        runCatching {
+            val qualitySelector = QualitySelector.from(
+                Quality.FHD,
+                FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)
+            )
+            val recorder = Recorder.Builder()
+                .setQualitySelector(qualitySelector)
+                .build()
+            VideoCapture.withOutput(recorder)
+        }.getOrNull()
     }
     val previewView = remember {
         PreviewView(context).apply {
@@ -270,7 +272,7 @@ fun CameraScreen() {
             }
 
             cameraProvider.unbindAll()
-            val boundCamera = if (captureMode == CaptureMode.PHOTO) {
+            val boundCamera = if (captureMode == CaptureMode.PHOTO || videoCapture == null) {
                 cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
             } else {
                 cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, videoCapture)
@@ -643,9 +645,13 @@ fun CameraScreen() {
                                 activeRecording = null
                                 isRecording = false
                             } else {
-                                activeRecording = startVideoRecording(
-                                    context = context,
-                                    videoCapture = videoCapture,
+                                val vc = videoCapture
+                                if (vc == null) {
+                                    Toast.makeText(context, "이 기기에서 동영상 녹화를 초기화할 수 없습니다.", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    activeRecording = startVideoRecording(
+                                        context = context,
+                                        videoCapture = vc,
                                     onStarted = { isRecording = true },
                                     onFinalized = { saved ->
                                         isRecording = false
@@ -658,6 +664,7 @@ fun CameraScreen() {
                                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     }
                                 )
+                                }
                             }
                         }
                     },
