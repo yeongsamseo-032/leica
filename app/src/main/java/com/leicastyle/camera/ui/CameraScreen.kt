@@ -180,7 +180,7 @@ fun CameraScreen() {
     val videoCapture = remember {
         val qualitySelector = QualitySelector.from(
             Quality.FHD,
-            FallbackStrategy.lowerQualityOrHigherQualityThan(Quality.FHD)
+            FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)
         )
         val recorder = Recorder.Builder()
             .setQualitySelector(qualitySelector)
