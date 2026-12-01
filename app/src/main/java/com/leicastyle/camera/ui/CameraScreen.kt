@@ -280,10 +280,14 @@ fun CameraScreen() {
             camera = boundCamera
 
             boundCamera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
-                minZoomRatio = state.minZoomRatio
-                maxZoomRatio = minOf(50.0f, state.maxZoomRatio).coerceAtLeast(state.minZoomRatio)
-                val clamped = zoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
-                runCatching { boundCamera.cameraControl.setZoomRatio(clamped) }
+                val newMin = state.minZoomRatio
+                val newMax = minOf(50.0f, state.maxZoomRatio).coerceAtLeast(newMin)
+                if (abs(minZoomRatio - newMin) > 0.001f) {
+                    minZoomRatio = newMin
+                }
+                if (abs(maxZoomRatio - newMax) > 0.001f) {
+                    maxZoomRatio = newMax
+                }
             }
 
             val range = boundCamera.cameraInfo.exposureState.exposureCompensationRange
@@ -313,11 +317,16 @@ fun CameraScreen() {
         }
     }
 
-    LaunchedEffect(zoomRatio, minZoomRatio, maxZoomRatio, camera) {
-        val low = minZoomRatio
-        val high = maxOf(minZoomRatio, maxZoomRatio)
+    LaunchedEffect(zoomRatio, camera) {
+        val cam = camera ?: return@LaunchedEffect
+        val state = cam.cameraInfo.zoomState.value
+        val low = state?.minZoomRatio ?: minZoomRatio
+        val high = minOf(50.0f, state?.maxZoomRatio ?: maxZoomRatio).coerceAtLeast(low)
         val clamped = zoomRatio.coerceIn(low, high)
-        runCatching { camera?.cameraControl?.setZoomRatio(clamped) }
+        val current = state?.zoomRatio ?: 1.0f
+        if (abs(current - clamped) > 0.005f) {
+            runCatching { cam.cameraControl.setZoomRatio(clamped) }
+        }
     }
 
     val zoomPresets = remember(minZoomRatio, maxZoomRatio, useFrontCamera) {
