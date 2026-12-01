@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity() {
 
         val requiredPermissions = buildList {
             add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
                 add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
@@ -45,27 +46,32 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             LeicaStyleCameraTheme {
-                var hasPermissions by remember {
+                var hasCameraPermission by remember {
                     mutableStateOf(
-                        requiredPermissions.all {
-                            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-                        }
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                            PackageManager.PERMISSION_GRANTED
                     )
                 }
 
                 val launcher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
                 ) { results ->
-                    hasPermissions = results.values.all { it }
+                    hasCameraPermission = results[Manifest.permission.CAMERA] == true ||
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
                 }
 
                 LaunchedEffect(Unit) {
-                    if (!hasPermissions) {
+                    val missing = requiredPermissions.any {
+                        ContextCompat.checkSelfPermission(this@MainActivity, it) !=
+                            PackageManager.PERMISSION_GRANTED
+                    }
+                    if (missing) {
                         launcher.launch(requiredPermissions)
                     }
                 }
 
-                if (hasPermissions) {
+                if (hasCameraPermission) {
                     CameraScreen()
                 } else {
                     Column(
@@ -77,7 +83,7 @@ class MainActivity : ComponentActivity() {
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "라이카 스타일 카메라를 사용하려면 카메라 권한이 필요합니다.",
+                            text = "라이카 스타일 카메라를 사용하려면 카메라 및 마이크 권한이 필요합니다.",
                             color = Color.White
                         )
                         Spacer(modifier = Modifier.height(16.dp))
