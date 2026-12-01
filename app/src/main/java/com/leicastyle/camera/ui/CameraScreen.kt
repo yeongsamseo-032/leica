@@ -16,6 +16,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -86,10 +87,13 @@ import com.leicastyle.camera.processor.LeicaImageProcessor
 import com.leicastyle.camera.ui.theme.LeicaCard
 import com.leicastyle.camera.ui.theme.LeicaRed
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 
 private enum class CaptureMode { PHOTO, VIDEO }
@@ -104,6 +108,21 @@ private enum class FlashOption(val label: String, val imageFlashMode: Int) {
         OFF -> AUTO
     }
 }
+
+private suspend fun awaitCameraProvider(context: Context): ProcessCameraProvider =
+    suspendCancellableCoroutine { cont ->
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener(
+            {
+                try {
+                    cont.resume(future.get())
+                } catch (e: Exception) {
+                    cont.resumeWithException(e)
+                }
+            },
+            ContextCompat.getMainExecutor(context)
+        )
+    }
 
 @Composable
 fun CameraScreen() {
@@ -145,6 +164,7 @@ fun CameraScreen() {
     var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
     var maxZoomRatio by remember { mutableFloatStateOf(50.0f) }
     var isSaving by remember { mutableStateOf(false) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
 
     // Video recording state
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
@@ -158,8 +178,12 @@ fun CameraScreen() {
             .build()
     }
     val videoCapture = remember {
+        val qualitySelector = QualitySelector.from(
+            Quality.FHD,
+            FallbackStrategy.lowerQualityOrHigherQualityThan(Quality.FHD)
+        )
         val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.FHD))
+            .setQualitySelector(qualitySelector)
             .build()
         VideoCapture.withOutput(recorder)
     }
@@ -172,7 +196,7 @@ fun CameraScreen() {
 
     DisposableEffect(Unit) {
         onDispose {
-            activeRecording?.stop()
+            runCatching { activeRecording?.stop() }
             captureExecutor.shutdown()
         }
     }
@@ -216,67 +240,82 @@ fun CameraScreen() {
     // Apply real-time preview filter on Android 12+ (API 31+)
     LaunchedEffect(selectedPreset, intensity) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val matrix = LeicaImageProcessor.buildColorMatrix(selectedPreset, intensity)
-            previewView.setRenderEffect(
-                RenderEffect.createColorFilterEffect(
-                    android.graphics.ColorMatrixColorFilter(matrix)
+            runCatching {
+                val matrix = LeicaImageProcessor.buildColorMatrix(selectedPreset, intensity)
+                previewView.setRenderEffect(
+                    RenderEffect.createColorFilterEffect(
+                        android.graphics.ColorMatrixColorFilter(matrix)
+                    )
                 )
-            )
+            }
         }
     }
 
-    // Bind CameraX (Photo or Video mode)
+    // Bind CameraX safely without blocking main thread
     LaunchedEffect(useFrontCamera, captureMode) {
-        activeRecording?.stop()
+        runCatching { activeRecording?.stop() }
         activeRecording = null
         isRecording = false
+        cameraError = null
 
-        val cameraProvider = ProcessCameraProvider.getInstance(context).get()
-        val preview = Preview.Builder().build().also {
-            it.surfaceProvider = previewView.surfaceProvider
-        }
-        val selector = if (useFrontCamera) {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        } else {
-            CameraSelector.DEFAULT_BACK_CAMERA
-        }
+        try {
+            val cameraProvider = awaitCameraProvider(context)
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+            val selector = if (useFrontCamera) {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            }
 
-        cameraProvider.unbindAll()
-        val boundCamera = if (captureMode == CaptureMode.PHOTO) {
-            cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
-        } else {
-            cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, videoCapture)
-        }
-        camera = boundCamera
+            cameraProvider.unbindAll()
+            val boundCamera = if (captureMode == CaptureMode.PHOTO) {
+                cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+            } else {
+                cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, videoCapture)
+            }
+            camera = boundCamera
 
-        boundCamera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
-            minZoomRatio = state.minZoomRatio
-            maxZoomRatio = minOf(50.0f, state.maxZoomRatio)
-            val clamped = zoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
-            boundCamera.cameraControl.setZoomRatio(clamped)
-        }
+            boundCamera.cameraInfo.zoomState.observe(lifecycleOwner) { state ->
+                minZoomRatio = state.minZoomRatio
+                maxZoomRatio = minOf(50.0f, state.maxZoomRatio).coerceAtLeast(state.minZoomRatio)
+                val clamped = zoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
+                runCatching { boundCamera.cameraControl.setZoomRatio(clamped) }
+            }
 
-        val range = boundCamera.cameraInfo.exposureState.exposureCompensationRange
-        val clampedEv = exposureIndex.coerceIn(range.lower, range.upper)
-        boundCamera.cameraControl.setExposureCompensationIndex(clampedEv)
+            val range = boundCamera.cameraInfo.exposureState.exposureCompensationRange
+            if (range.lower <= range.upper) {
+                val clampedEv = exposureIndex.coerceIn(range.lower, range.upper)
+                runCatching { boundCamera.cameraControl.setExposureCompensationIndex(clampedEv) }
+            }
+        } catch (e: Exception) {
+            cameraError = e.localizedMessage ?: "카메라를 초기화할 수 없습니다."
+        }
     }
 
     // Sync Flash / Torch
     LaunchedEffect(flashOption, captureMode, camera) {
         imageCapture.flashMode = flashOption.imageFlashMode
         val torchOn = captureMode == CaptureMode.VIDEO && flashOption == FlashOption.ON
-        camera?.cameraControl?.enableTorch(torchOn)
+        runCatching { camera?.cameraControl?.enableTorch(torchOn) }
     }
 
     LaunchedEffect(exposureIndex, camera) {
         val cam = camera ?: return@LaunchedEffect
         val range = cam.cameraInfo.exposureState.exposureCompensationRange
-        cam.cameraControl.setExposureCompensationIndex(exposureIndex.coerceIn(range.lower, range.upper))
+        if (range.lower <= range.upper) {
+            runCatching {
+                cam.cameraControl.setExposureCompensationIndex(exposureIndex.coerceIn(range.lower, range.upper))
+            }
+        }
     }
 
     LaunchedEffect(zoomRatio, minZoomRatio, maxZoomRatio, camera) {
-        val clamped = zoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
-        camera?.cameraControl?.setZoomRatio(clamped)
+        val low = minZoomRatio
+        val high = maxOf(minZoomRatio, maxZoomRatio)
+        val clamped = zoomRatio.coerceIn(low, high)
+        runCatching { camera?.cameraControl?.setZoomRatio(clamped) }
     }
 
     val zoomPresets = remember(minZoomRatio, maxZoomRatio, useFrontCamera) {
@@ -288,8 +327,8 @@ fun CameraScreen() {
             }
         } else {
             buildList {
-                if (minZoomRatio < 0.9f) add(minZoomRatio) // 초광각 (0.5x~0.6x)
-                add(1.0f)                                   // 광각 (1x)
+                if (minZoomRatio < 0.9f) add(minZoomRatio)
+                add(1.0f)
                 if (maxZoomRatio >= 2.0f) add(2.0f)
                 if (maxZoomRatio >= 3.0f) add(3.0f)
                 if (maxZoomRatio >= 5.0f) add(5.0f)
@@ -334,7 +373,6 @@ fun CameraScreen() {
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // Flash ON / OFF / AUTO cycle button
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(16.dp))
@@ -378,7 +416,7 @@ fun CameraScreen() {
             }
         }
 
-        // Viewfinder with pinch-to-zoom & manual zoom controls
+        // Viewfinder
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -387,7 +425,8 @@ fun CameraScreen() {
                 .pointerInput(minZoomRatio, maxZoomRatio) {
                     detectTransformGestures { _, _, zoomChange, _ ->
                         if (zoomChange != 1f) {
-                            zoomRatio = (zoomRatio * zoomChange).coerceIn(minZoomRatio, maxZoomRatio)
+                            val high = maxOf(minZoomRatio, maxZoomRatio)
+                            zoomRatio = (zoomRatio * zoomChange).coerceIn(minZoomRatio, high)
                         }
                     }
                 }
@@ -399,6 +438,23 @@ fun CameraScreen() {
 
             if (showGrid) {
                 RuleOfThirdsGrid(modifier = Modifier.fillMaxSize())
+            }
+
+            if (cameraError != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = 0.85f))
+                        .padding(16.dp)
+                ) {
+                    Text(
+                        text = "카메라 오류: $cameraError",
+                        color = Color.White,
+                        fontSize = 13.sp
+                    )
+                }
             }
 
             // Zoom Pill Bar + Manual Zoom Slider
@@ -424,7 +480,7 @@ fun CameraScreen() {
                             modifier = Modifier.width(74.dp)
                         )
                         Slider(
-                            value = zoomRatio.coerceIn(minZoomRatio, maxZoomRatio),
+                            value = zoomRatio.coerceIn(minZoomRatio, maxOf(minZoomRatio, maxZoomRatio)),
                             onValueChange = { zoomRatio = it },
                             valueRange = minZoomRatio..maxOf(minZoomRatio + 0.1f, maxZoomRatio),
                             colors = SliderDefaults.colors(
@@ -464,7 +520,6 @@ fun CameraScreen() {
                         }
                     }
 
-                    // Toggle Manual Zoom Slider button
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
@@ -533,7 +588,7 @@ fun CameraScreen() {
             }
         }
 
-        // Bottom Shutter Controls (Shutter size reduced to 70%: 52.dp)
+        // Bottom Shutter Controls (70% size: 52.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -555,7 +610,6 @@ fun CameraScreen() {
                 )
             }
 
-            // 70% sized shutter / record button (52.dp)
             Box(
                 modifier = Modifier
                     .size(52.dp)
@@ -563,14 +617,7 @@ fun CameraScreen() {
                     .border(2.5.dp, Color.White, CircleShape)
                     .padding(4.dp)
                     .clip(if (isRecording) RoundedCornerShape(8.dp) else CircleShape)
-                    .background(
-                        when {
-                            isSaving -> Color.Gray
-                            isRecording -> LeicaRed
-                            captureMode == CaptureMode.VIDEO -> LeicaRed
-                            else -> LeicaRed
-                        }
-                    )
+                    .background(if (isSaving) Color.Gray else LeicaRed)
                     .clickable(enabled = !isSaving) {
                         if (captureMode == CaptureMode.PHOTO) {
                             isSaving = true
@@ -592,7 +639,7 @@ fun CameraScreen() {
                             )
                         } else {
                             if (isRecording) {
-                                activeRecording?.stop()
+                                runCatching { activeRecording?.stop() }
                                 activeRecording = null
                                 isRecording = false
                             } else {
@@ -782,34 +829,39 @@ private fun startVideoRecording(
     videoCapture: VideoCapture<Recorder>,
     onStarted: () -> Unit,
     onFinalized: (Boolean) -> Unit
-): Recording {
-    val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-    val filename = "LEICA_VIDEO_$timestamp.mp4"
-    val values = ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-        put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/LeicaStyleCam")
+): Recording? {
+    return try {
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val filename = "LEICA_VIDEO_$timestamp.mp4"
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/LeicaStyleCam")
+            }
         }
-    }
-    val outputOptions = MediaStoreOutputOptions.Builder(
-        context.contentResolver,
-        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-    ).setContentValues(values).build()
+        val outputOptions = MediaStoreOutputOptions.Builder(
+            context.contentResolver,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        ).setContentValues(values).build()
 
-    val hasAudio = ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.RECORD_AUDIO
-    ) == PackageManager.PERMISSION_GRANTED
+        val hasAudio = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
 
-    val pending = videoCapture.output.prepareRecording(context, outputOptions).apply {
-        if (hasAudio) withAudioEnabled()
-    }
-
-    return pending.start(ContextCompat.getMainExecutor(context)) { event ->
-        when (event) {
-            is VideoRecordEvent.Start -> onStarted()
-            is VideoRecordEvent.Finalize -> onFinalized(!event.hasError())
+        val pending = videoCapture.output.prepareRecording(context, outputOptions).apply {
+            if (hasAudio) withAudioEnabled()
         }
+
+        pending.start(ContextCompat.getMainExecutor(context)) { event ->
+            when (event) {
+                is VideoRecordEvent.Start -> onStarted()
+                is VideoRecordEvent.Finalize -> onFinalized(!event.hasError())
+            }
+        }
+    } catch (_: Exception) {
+        onFinalized(false)
+        null
     }
 }
